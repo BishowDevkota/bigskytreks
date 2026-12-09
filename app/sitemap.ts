@@ -1,0 +1,185 @@
+import type { MetadataRoute } from "next";
+import { prisma } from "@/lib/prisma";
+import { SITE_URL, seoImageUrl } from "@/lib/seo";
+import { RESERVED_PAGE_SLUGS } from "@/lib/sitemap-tree";
+
+const baseUrl = SITE_URL;
+
+// Regenerated at least hourly; trek and blog saves also revalidate it at once.
+// Without this the sitemap was a build-time snapshot: anything published after
+// a deploy — or written straight to the database by the content scripts —
+// never reached it, and the live file listed one blog post while six were
+// published.
+export const revalidate = 3600;
+
+export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
+  const [categories, treks, blogPosts, siteSettings, homeSettings, pageSettings, pages, teamMembers, authors] = await Promise.all([
+    prisma.category.findMany({
+      where: { status: "published" },
+      select: { slug: true, heroImage: true, updatedAt: true },
+    }),
+    prisma.trek.findMany({
+      where: { status: "published" },
+      select: {
+        slug: true,
+        category: { select: { slug: true } },
+        heroImage: true,
+        updatedAt: true,
+      },
+    }),
+    prisma.blogPost.findMany({
+      where: { status: "published" },
+      select: { slug: true, heroImage: true, ogImage: true, updatedAt: true },
+    }),
+    prisma.siteSetting.findUnique({
+      where: { id: "site-settings" },
+      select: { updatedAt: true },
+    }),
+    prisma.homePageSettings.findUnique({
+      where: { id: "home-settings" },
+      select: { updatedAt: true, heroImage: true },
+    }),
+    prisma.siteSetting.findUnique({
+      where: { id: "site-settings" },
+      select: { pageContent: true, updatedAt: true },
+    }),
+    prisma.page.findMany({
+      where: { status: "published" },
+      select: { slug: true, updatedAt: true, heroImage: true, ogImage: true },
+    }),
+    prisma.teamMember.findMany({
+      where: { status: "published" },
+      select: { slug: true, image: true, updatedAt: true },
+    }),
+    // Only authors who actually have a published post. An author page with no
+    // articles is a thin, near-empty page — indexable, but not worth asking
+    // Google to crawl, and a sitemap full of them dilutes the good URLs.
+    prisma.author.findMany({
+      where: { blogPosts: { some: { status: "published" } } },
+      select: { slug: true, avatar: true, updatedAt: true },
+    }),
+  ]);
+
+  const pageContent = (() => {
+    try {
+      return pageSettings?.pageContent ? JSON.parse(pageSettings.pageContent) : null;
+    } catch {
+      return null;
+    }
+  })();
+  const contentTimestamps = [
+    siteSettings?.updatedAt,
+    homeSettings?.updatedAt,
+    pageSettings?.updatedAt,
+    pageContent?.about?.updatedAt,
+    pageContent?.contact?.updatedAt,
+    pageContent?.blog?.updatedAt,
+  ].filter(Boolean) as Date[];
+  const staticLastModified = contentTimestamps.length
+    ? new Date(Math.max(...contentTimestamps.map((d) => d.getTime())))
+    : new Date();
+
+  // Static pages
+  const staticRoutes = [
+    {
+      url: baseUrl,
+      lastModified: staticLastModified,
+      changeFrequency: "weekly" as const,
+      priority: 1.0,
+      images: [seoImageUrl(homeSettings?.heroImage || pageContent?.home?.hero?.backgroundImage)].filter(Boolean) as string[],
+    },
+    {
+      url: `${baseUrl}/blog`,
+      lastModified: staticLastModified,
+      changeFrequency: "weekly" as const,
+      priority: 0.7,
+      images: [seoImageUrl(pageContent?.blog?.hero?.backgroundImage)].filter(Boolean) as string[],
+    },
+    {
+      url: `${baseUrl}/about`,
+      lastModified: staticLastModified,
+      changeFrequency: "monthly" as const,
+      priority: 0.5,
+      images: [seoImageUrl(pageContent?.about?.hero?.backgroundImage)].filter(Boolean) as string[],
+    },
+    {
+      url: `${baseUrl}/contact`,
+      lastModified: staticLastModified,
+      changeFrequency: "monthly" as const,
+      priority: 0.5,
+      images: [seoImageUrl(pageContent?.contact?.hero?.backgroundImage)].filter(Boolean) as string[],
+    },
+  ];
+
+  // Category listing pages (e.g., /treks, /tour, /climbing)
+  const categoryRoutes = categories.map((cat) => ({
+    url: `${baseUrl}/${cat.slug}`,
+    lastModified: cat.updatedAt,
+    changeFrequency: "weekly" as const,
+    priority: 0.9,
+    images: [seoImageUrl(cat.heroImage)].filter(Boolean) as string[],
+  }));
+
+  // Product detail pages (e.g., /treks/everest-base-camp). The per-trek
+  // /fix-departure pages are left out on purpose: they are noindex (each one
+  // repeats its product page's departure table), and a sitemap should list
+  // only URLs meant for the index.
+  const trekRoutes = treks.map((trek) => ({
+    url: `${baseUrl}/${trek.category?.slug || "treks"}/${trek.slug}`,
+    lastModified: trek.updatedAt,
+    changeFrequency: "weekly" as const,
+    priority: 0.8,
+    images: [seoImageUrl(trek.heroImage)].filter(Boolean) as string[],
+  }));
+
+  // Blog routes
+  const blogRoutes = blogPosts.map((post) => ({
+    url: `${baseUrl}/blog/${post.slug}`,
+    lastModified: post.updatedAt,
+    changeFrequency: "monthly" as const,
+    priority: 0.6,
+    images: [seoImageUrl(post.ogImage || post.heroImage)].filter(Boolean) as string[],
+  }));
+
+  const categorySlugs = new Set(categories.map((category) => category.slug));
+  const pageRoutes = pages
+    .filter((page) => !RESERVED_PAGE_SLUGS.has(page.slug) && !categorySlugs.has(page.slug))
+    .map((page) => ({
+      url: `${baseUrl}/${page.slug}`,
+      lastModified: page.updatedAt,
+      changeFrequency: "monthly" as const,
+      priority: 0.6,
+      images: [seoImageUrl(page.ogImage || page.heroImage)].filter(Boolean) as string[],
+    }));
+
+  // Team bios (/about/team/[slug]) and author archives (/author/[slug]) are
+  // public, indexable pages rendered by real routes, but nothing here listed
+  // them — so they were discoverable only by internal link. Both carry E-E-A-T
+  // signals (named people behind the trips and the articles), which is exactly
+  // the kind of page worth surfacing to Google explicitly.
+  const teamRoutes = teamMembers.map((member) => ({
+    url: `${baseUrl}/about/team/${member.slug}`,
+    lastModified: member.updatedAt,
+    changeFrequency: "monthly" as const,
+    priority: 0.4,
+    images: [seoImageUrl(member.image)].filter(Boolean) as string[],
+  }));
+
+  const authorRoutes = authors.map((author) => ({
+    url: `${baseUrl}/author/${author.slug}`,
+    lastModified: author.updatedAt,
+    changeFrequency: "monthly" as const,
+    priority: 0.4,
+    images: [seoImageUrl(author.avatar)].filter(Boolean) as string[],
+  }));
+
+  return [
+    ...staticRoutes,
+    ...categoryRoutes,
+    ...trekRoutes,
+    ...blogRoutes,
+    ...pageRoutes,
+    ...teamRoutes,
+    ...authorRoutes,
+  ];
+}
